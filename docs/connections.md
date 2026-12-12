@@ -14,7 +14,11 @@ For a reusable setup, import a project file such as [project.pulse.json](../exam
 
 The range menu uses cached 24-hour, 7-day, 30-day and lifetime summaries. A project can be younger than its selected window; that does not make the window unavailable. Deleted or unrecorded source history cannot be recovered.
 
-Projects appear when their source supports the selected period. The range menu lists projects without history for that period; all saved projects remain in Settings. A plain summary without range data supports lifetime; adding it selects an available period. Use **ⓘ** to choose KPIs; **About this data** explains coverage.
+Switch periods with **⌘1** through **⌘4**. Projects stay in place when a period is unavailable. Use **Show all time** or the offered period to switch the whole panel. A plain summary supports lifetime. A zero is a measured value. **No data** means the source supplied no value. **Stale** marks an older reading and **Cached** means a refresh failed and Pulse kept the last reading.
+
+Tab to a project’s arrow. Use Right to expand, Left to collapse or Space to toggle. When a source already supplies matching daily counts, the 24h drawer shows the source’s dated totals. The current day is partial. These two calendar days are separate from the rolling 24-hour headline.
+
+Use **ⓘ** to choose KPIs and **About this data** to check coverage. Refresh in a project’s settings updates that connection alone.
 
 ## Connect a service
 

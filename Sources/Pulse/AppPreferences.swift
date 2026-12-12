@@ -4,6 +4,26 @@ import Foundation
 import PulseCore
 import ServiceManagement
 
+enum PulseAppearance: String, CaseIterable {
+    case system, light, dark
+
+    var title: String {
+        switch self {
+        case .system: "System"
+        case .light: "Light"
+        case .dark: "Dark"
+        }
+    }
+
+    @MainActor var native: NSAppearance? {
+        switch self {
+        case .system: nil  // Let AppKit follow changes to the Mac’s appearance.
+        case .light: NSAppearance(named: .aqua)
+        case .dark: NSAppearance(named: .darkAqua)
+        }
+    }
+}
+
 @MainActor
 final class AppPreferences: ObservableObject {
     @Published private(set) var openAtLogin = false

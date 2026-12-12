@@ -56,7 +56,9 @@ struct ConnectionsView: View {
             }
         } detail: {
             if destination == .general {
-                GeneralSettings(preferences: preferences)
+                GeneralSettings(preferences: preferences, appearance: Binding(
+                    get: { store.appearance }, set: store.selectAppearance
+                ))
             } else if destination == .cloud {
                 PrivateCloudSyncSettings(store: store)
             } else if let project = store.connections.first(where: { $0.id == selectedID }) {
@@ -64,11 +66,20 @@ struct ConnectionsView: View {
                     Section {
                         LabeledContent("Connection", value: project.kind.title)
                         LabeledContent("Refresh", value: "Every \(project.intervalSeconds / 60) minutes")
-                        LabeledContent("Status", value: !project.enabled ? "Paused" : store.errors[project.id] != nil ? "Needs attention" : store.snapshots[project.id] != nil ? "Connected" : "Waiting for data")
-                        if let snapshot = store.snapshot(for: project.id) {
-                            ForEach(snapshot.metrics) { metric in LabeledContent(metric.label, value: metric.value) }
-                            LabeledContent("Last update") { Text(snapshot.fetchedAt, style: .relative).foregroundStyle(.secondary) }
+                        let reading = MetricReading(project: project, raw: store.rawSnapshot(for: project.id),
+                                                    selected: store.snapshot(for: project.id), failed: store.errors[project.id] != nil,
+                                                    updating: store.refreshing.contains(project.id))
+                        TimelineView(.periodic(from: .now, by: 30)) { context in
+                            LabeledContent("Status", value: reading.state(at: context.date).title)
                         }
+                        LabeledContent("Time range", value: store.selectedRange.title)
+                        ForEach(reading.metrics) { metric in
+                            LabeledContent(metric.label, value: MetricReading.value(metric.value) ?? "No data")
+                        }
+                        if let date = reading.measuredAt {
+                            LabeledContent("Last measured") { Text(date, style: .relative).foregroundStyle(.secondary).help(date.formatted()) }
+                        }
+                        if store.alertDeliveryPending.contains(project.id) { Text("Alert delivery pending").font(.caption) }
                         if let message = store.errors[project.id] { Text(message).font(.caption).foregroundStyle(.orange).textSelection(.enabled) }
                     } header: {
                         HStack(spacing: 10) {
@@ -77,13 +88,9 @@ struct ConnectionsView: View {
                         }
                     }
                     Section {
-                        HStack {
-                            Button("Credentials…") { editor = EditorItem(connection: project, credentialsOnly: true) }
-                            Button("Advanced…") { editor = EditorItem(connection: project) }
-                            Button("Refresh") { Task { await store.refreshAll() } }.disabled(store.isRefreshing || !project.enabled)
-                            Button("Test alert") {
-                                Task { do { try await store.testNotification(for: project) } catch { self.error = error.localizedDescription } }
-                            }.disabled(!project.notificationsEnabled)
+                        ViewThatFits(in: .horizontal) {
+                            HStack { connectionActions(project) }.fixedSize()
+                            VStack(alignment: .leading, spacing: 8) { connectionActions(project) }
                         }
                     }
                     localDataSection
@@ -120,6 +127,17 @@ struct ConnectionsView: View {
         .onReceive(NotificationCenter.default.publisher(for: .pulseShowSettings)) {
             if let requested = $0.object as? SettingsDestination { navigate(to: requested) }
         }
+    }
+
+    @ViewBuilder private func connectionActions(_ project: ProjectConnection) -> some View {
+        Button("Credentials…") { editor = EditorItem(connection: project, credentialsOnly: true) }
+        Button("Advanced…") { editor = EditorItem(connection: project) }
+        Button("Refresh") { Task { await store.refreshProject(project.id) } }
+            .disabled(store.refreshing.contains(project.id) || !project.enabled)
+            .help("Refresh \(project.name)")
+        Button("Test alert") {
+            Task { do { try await store.testNotification(for: project) } catch { self.error = error.localizedDescription } }
+        }.disabled(!project.notificationsEnabled)
     }
 
     private var localDataSection: some View {
@@ -202,9 +220,16 @@ extension Notification.Name {
 
 private struct GeneralSettings: View {
     @ObservedObject var preferences: AppPreferences
+    @Binding var appearance: PulseAppearance
+
     var body: some View {
         Form {
             Section {
+                Picker("Appearance", selection: $appearance) {
+                    ForEach(PulseAppearance.allCases, id: \.self) { choice in
+                        Text(choice.title).tag(choice)
+                    }
+                }.pickerStyle(.segmented)
                 Toggle("Open at Login", isOn: Binding(get: { preferences.openAtLogin }, set: { enabled in
                     Task { await preferences.setOpenAtLogin(enabled) }
                 })).disabled(preferences.loginBusy || !preferences.canConfigureLoginItem)

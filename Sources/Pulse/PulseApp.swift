@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import PulseCore
 import SwiftUI
 import UserNotifications
@@ -17,6 +18,7 @@ enum PulseApp {
 final class PulseAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     private var statusItem: NSStatusItem?
     private let popover = NSPopover()
+    private var appearanceObserver: AnyCancellable?
     private var panelObserver: NSObjectProtocol?
     private var didStartStore = false
     private var pendingWidgetLink: WidgetDeepLink?
@@ -25,8 +27,11 @@ final class PulseAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificatio
         NSApp.setActivationPolicy(.accessory)
         configureMenus()
         UNUserNotificationCenter.current().delegate = self
-        if ProcessInfo.processInfo.arguments.contains("--dark") { NSApp.appearance = NSAppearance(named: .darkAqua) }
-        if ProcessInfo.processInfo.arguments.contains("--light") { NSApp.appearance = NSAppearance(named: .aqua) }
+        appearanceObserver = AppStore.shared.$appearance.sink { [weak self] choice in
+            let appearance = choice.native
+            NSApp.appearance = appearance
+            self?.popover.appearance = appearance
+        }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = item.button {
             button.image = NSImage(systemSymbolName: "waveform.path.ecg", accessibilityDescription: "Pulse")
@@ -40,10 +45,7 @@ final class PulseAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificatio
         // SwiftUI supplies each intermediate content height. AppKit must not
         // start a second resize animation for every one of those frames.
         popover.animates = false
-        if ProcessInfo.processInfo.arguments.contains("--light") { popover.appearance = NSAppearance(named: .aqua) }
-        if ProcessInfo.processInfo.arguments.contains("--dark") { popover.appearance = NSAppearance(named: .darkAqua) }
         let controller = NSHostingController(rootView: PulsePanel(store: .shared))
-        controller.view.appearance = popover.appearance
         controller.sizingOptions = [.preferredContentSize]
         popover.contentViewController = controller
         panelObserver = NotificationCenter.default.addObserver(forName: .pulseShowPanel, object: nil, queue: .main) { [weak self] _ in
@@ -204,36 +206,29 @@ enum AppWindows {
         showSettings(store: store, destination: .general)
     }
 
-    static func showPreview(store: AppStore) {
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 364, height: 680), styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        window.title = "Pulse"
-        let host = NSHostingView(rootView: PulsePanel(store: store)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .background(.regularMaterial))
-        // The review window is fixed. Keep its header anchored while the
-        // compact panel changes size inside it.
+    private static func panelWindow(store: AppStore, title: String) -> NSWindow {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 364, height: 680),
+                              styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        window.title = title
+        let host = NSHostingView(rootView: PulsePanel(store: store, windowed: true))
         host.sizingOptions = []
         window.contentView = host
+        window.contentMinSize = NSSize(width: 364, height: 300)
+        window.contentMaxSize = NSSize(width: 560, height: 1000)
         window.isReleasedWhenClosed = false
         window.center()
-        preview = window
-        window.makeKeyAndOrderFront(nil)
+        return window
+    }
+
+    static func showPreview(store: AppStore) {
+        preview = panelWindow(store: store, title: "Pulse")
+        preview?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
     static func showExamples() {
         if examples == nil {
-            let store = AppStore(examplesOnly: true)
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 364, height: 680), styleMask: [.titled, .closable], backing: .buffered, defer: false)
-            window.title = "Pulse — Example Projects"
-            let host = NSHostingView(rootView: PulsePanel(store: store)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                .background(.regularMaterial))
-            host.sizingOptions = []
-            window.contentView = host
-            window.isReleasedWhenClosed = false
-            window.center()
-            examples = window
+            examples = panelWindow(store: AppStore(examplesOnly: true), title: "Pulse — Example Projects")
         }
         examples?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)

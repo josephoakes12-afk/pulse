@@ -7,6 +7,32 @@ import UserNotifications
 
 enum MetricPlacement { case headline, drawer }
 
+enum RefreshScope: Sendable {
+    case due, all, project(UUID)
+
+    func targets(in connections: [ProjectConnection], refreshing: Set<UUID>,
+                 lastAttempts: [UUID: Date], now: Date) -> [ProjectConnection] {
+        connections.filter { connection in
+            guard connection.enabled, !refreshing.contains(connection.id) else { return false }
+            switch self {
+            case .due:
+                guard let last = lastAttempts[connection.id] else { return true }
+                return now.timeIntervalSince(last) >= Double(max(60, connection.intervalSeconds))
+            case .all: return true
+            case .project(let id): return connection.id == id
+            }
+        }
+    }
+
+    func shouldInspect(lastSuccess: Date?, now: Date) -> Bool {
+        guard let lastSuccess else { return true }
+        // Polls reuse discovered metrics. A manual refresh can find schema
+        // changes, but repeated clicks need only collect the values.
+        if case .due = self { return false }
+        return now.timeIntervalSince(lastSuccess) >= 60
+    }
+}
+
 @MainActor
 final class AppStore: ObservableObject {
     static let shared = AppStore()
@@ -15,24 +41,27 @@ final class AppStore: ObservableObject {
     @Published private(set) var snapshots: [UUID: ProjectSnapshot] = [:]
     @Published private(set) var errors: [UUID: String] = [:]
     @Published private(set) var refreshing: Set<UUID> = []
-    @Published private(set) var recentEvents: [UUID: [PulseEvent]] = [:]
+    @Published private(set) var alertDeliveryPending: Set<UUID> = []
     @Published private(set) var metricVisibilities: [UUID: MetricVisibility] = [:]
     @Published private(set) var cloudSyncStatus = PrivateCloudSyncStatus()
     @Published private(set) var cloudSummary: WidgetSnapshot?
     @Published var widgetFocusProjectID: UUID?
     @Published var storageError: String?
     @Published var showExamples: Bool = true
+    @Published private(set) var appearance: PulseAppearance = .system
     @Published private(set) var selectedRange: MetricTimeRange = .last7Days
     @Published private var demoProjects = DemoData.projects
+    private let demoSnapshots: [UUID: ProjectSnapshot]
     private var storage: LocalStore?
     private var viewStateURL: URL?
+    private var viewState: [String: String] = [:]
     private let credentials = CredentialStore()
     private var timer: Task<Void, Never>?
     private var observers: [NSObjectProtocol] = []
     private var lastAttempts: [UUID: Date] = [:]
     private var started = false
     private var isMutating = false
-    private var inspectedConnections: Set<String> = []
+    private var lastInspections: [UUID: Date] = [:]
     private var pendingRangeReveals: [UUID: MetricTimeRange] = [:]
     private var visibilityWrites: [UUID: (id: UUID, task: Task<Void, Error>)] = [:]
     private var widgetBridge: WidgetBridge?
@@ -42,31 +71,26 @@ final class AppStore: ObservableObject {
     var isDemo: Bool { connections.isEmpty && cloudSummary == nil && showExamples }
     var isCloudReceiver: Bool { connections.isEmpty && cloudSummary != nil }
     var cloudProjects: [WidgetProject] {
-        cloudSummary?.projects.filter { $0.enabled && $0.range(rawValue: selectedRange.rawValue) != nil } ?? []
+        cloudSummary?.projects.filter(\.enabled) ?? []
     }
     var displayedConnections: [ProjectConnection] {
         if isDemo { return demoProjects }
-        return connections.filter { isVisibleInSelectedRange($0) }
-    }
-    var unavailableConnections: [ProjectConnection] {
-        isDemo ? [] : connections.filter { !isVisibleInSelectedRange($0) }
+        // A range without history is still a connection. Keep its identity and
+        // place in the list so the panel can explain what is unavailable.
+        return connections
     }
     var isRefreshing: Bool { !refreshing.isEmpty }
 
-    private func isVisibleInSelectedRange(_ connection: ProjectConnection) -> Bool {
-        // A pending or failed collection must remain visible. Hide only a
-        // successfully measured source that explicitly cannot supply this range.
-        guard errors[connection.id] == nil, let snapshot = snapshots[connection.id] else { return true }
-        return snapshot.supports(selectedRange)
-    }
-
-    init(examplesOnly: Bool = false) {
+    init(examplesOnly: Bool = false, exampleSnapshots: [ProjectSnapshot]? = nil,
+         arguments: [String] = ProcessInfo.processInfo.arguments) {
         self.examplesOnly = examplesOnly
+        // Build fictional examples once, including their original measurement
+        // time. Reading a value or changing range must not make it look newer.
+        demoSnapshots = Dictionary((exampleSnapshots ?? DemoMetricRanges.snapshots()).map { ($0.projectID, $0) }, uniquingKeysWith: { _, latest in latest })
         // The review window has no database, credentials, timers or bridges.
         // Every interaction in it is an in-memory presentation change.
         guard !examplesOnly else { return }
         do {
-            let arguments = ProcessInfo.processInfo.arguments
             let directory: URL
             if let index = arguments.firstIndex(of: "--data-directory"), arguments.indices.contains(index + 1) {
                 directory = URL(fileURLWithPath: arguments[index + 1], isDirectory: true)
@@ -77,9 +101,15 @@ final class AppStore: ObservableObject {
             dataDirectoryURL = directory
             viewStateURL = directory.appendingPathComponent("view-state.json")
             if let viewStateURL, let data = try? Data(contentsOf: viewStateURL),
-               let saved = try? JSONDecoder().decode([String: String].self, from: data),
-               let range = saved["range"].flatMap(MetricTimeRange.init(rawValue:)) { selectedRange = range }
+               let saved = try? JSONDecoder().decode([String: String].self, from: data) {
+                viewState = saved
+                selectedRange = saved["range"].flatMap(MetricTimeRange.init(rawValue:)) ?? .last7Days
+                appearance = saved["appearance"].flatMap(PulseAppearance.init(rawValue:)) ?? .system
+            }
         } catch { storageError = "Pulse couldn’t open its local storage. \(error.localizedDescription)" }
+        // Preview overrides never change the stored choice when a range is saved.
+        if arguments.contains("--light") { appearance = .light }
+        else if arguments.contains("--dark") { appearance = .dark }
     }
 
     func start() async {
@@ -90,7 +120,6 @@ final class AppStore: ObservableObject {
             connections = try await storage.loadConnections()
             metricVisibilities = try await storage.loadMetricVisibility()
             snapshots = Dictionary(uniqueKeysWithValues: try await storage.loadSnapshots().map { ($0.projectID, $0) })
-            await loadEvents()
         } catch { storageError = error.localizedDescription }
         if ProcessInfo.processInfo.arguments.contains("--empty") { showExamples = false }
         if ProcessInfo.processInfo.arguments.contains("--demo") { connections = []; snapshots = [:]; showExamples = true }
@@ -111,7 +140,7 @@ final class AppStore: ObservableObject {
             }
         }
         observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in await self?.refreshAll() }
+            Task { @MainActor in await self?.refreshDue() }
         })
     }
 
@@ -147,7 +176,7 @@ final class AppStore: ObservableObject {
     }
 
     func rawSnapshot(for id: UUID) -> ProjectSnapshot? {
-        isDemo ? DemoMetricRanges.snapshots().first(where: { $0.projectID == id }) : snapshots[id]
+        isDemo ? demoSnapshots[id] : snapshots[id]
     }
 
     func metricIsVisible(_ metricID: UUID, projectID: UUID, placement: MetricPlacement) -> Bool {
@@ -268,28 +297,36 @@ final class AppStore: ObservableObject {
     }
 
     private func setSelectedRange(_ range: MetricTimeRange) {
+        guard selectedRange != range else { return }
         selectedRange = range
+        saveViewState("range", value: range.rawValue)
+    }
+
+    func selectAppearance(_ choice: PulseAppearance) {
+        guard appearance != choice else { return }
+        appearance = choice
+        saveViewState("appearance", value: choice.rawValue)
+    }
+
+    private func saveViewState(_ key: String, value: String) {
         guard let viewStateURL else { return }
+        viewState[key] = value
         do {
-            try JSONEncoder().encode(["range": range.rawValue]).write(to: viewStateURL, options: .atomic)
+            try JSONEncoder().encode(viewState).write(to: viewStateURL, options: .atomic)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: viewStateURL.path)
-        } catch { storageError = "The selected time range couldn’t be saved." }
+        } catch { storageError = "The display settings couldn’t be saved." }
     }
 
-    func refreshDue() async {
-        guard !isDemo else { return }
-        let now = Date()
-        let due = connections.filter { $0.enabled && now.timeIntervalSince(lastAttempts[$0.id] ?? .distantPast) >= Double(max(60, $0.intervalSeconds)) }
-        await withTaskGroup(of: Void.self) { group in
-            for connection in due { group.addTask { await self.refresh(connection) } }
-        }
-    }
+    func refreshDue() async { await refreshConnections(.due) }
+    func refreshAll() async { await refreshConnections(.all) }
+    func refreshProject(_ id: UUID) async { await refreshConnections(.project(id)) }
 
-    func refreshAll() async {
+    private func refreshConnections(_ scope: RefreshScope) async {
         guard !isDemo else { return }
-        inspectedConnections.removeAll()
+        let targets = scope.targets(in: connections, refreshing: refreshing, lastAttempts: lastAttempts, now: Date())
+        guard !targets.isEmpty else { return }
         await withTaskGroup(of: Void.self) { group in
-            for connection in connections where connection.enabled { group.addTask { await self.refresh(connection) } }
+            for connection in targets { group.addTask { await self.refresh(connection, scope: scope) } }
         }
     }
 
@@ -301,7 +338,7 @@ final class AppStore: ObservableObject {
         }
     }
 
-    private func refresh(_ candidate: ProjectConnection) async {
+    private func refresh(_ candidate: ProjectConnection, scope: RefreshScope = .due) async {
         var connection = candidate
         guard connection.enabled, isCurrent(connection), !refreshing.contains(connection.id), let storage else { return }
         refreshing.insert(connection.id)
@@ -316,41 +353,48 @@ final class AppStore: ObservableObject {
                 try credentialStore.load(for: projectID)
             }.value
             guard isCurrent(connection) else { return }
-            connection = await inspectAutomaticStats(connection, secret: secret)
+            if scope.shouldInspect(lastSuccess: lastInspections[projectID], now: Date()) {
+                connection = await inspectAutomaticStats(connection, secret: secret)
+            }
             guard isCurrent(connection) else { return }
             let snapshot = try await collect(connection, secret: secret)
             // A removed or edited connection cannot be overwritten by a late response.
             guard isCurrent(connection) else { return }
-            let authorized = await notificationAuthorization()
+            let authorized = connection.notificationsEnabled ? await notificationAuthorization() : false
             guard isCurrent(connection) else { return }
             let pending = try await storage.acceptSnapshot(snapshot, notificationsEnabled: connection.notificationsEnabled && authorized, expectedConnection: connection)
             guard isCurrent(connection) else { return }
             snapshots[connection.id] = snapshot
-            errors.removeValue(forKey: connection.id)
+            if errors[projectID] != nil { errors.removeValue(forKey: projectID) }
             // Setup should reveal the newly connected source, including an API
             // that supplies totals only. Routine polls never change the range.
             if let originalRange = pendingRangeReveals.removeValue(forKey: connection.id), selectedRange == originalRange,
                !snapshot.supports(selectedRange), let range = snapshot.supports(.lifetime) ? .lifetime : snapshot.availableRanges.first {
                 setSelectedRange(range)
             }
+            var deliveryFailed = false
             if pending.count > 3, let first = pending.first, let last = pending.last {
                 guard isCurrent(connection), connection.notificationsEnabled else { return }
                 let summary = PulseEvent(id: "batch:\(first.id):\(last.id)", title: "\(pending.count) new events. \(last.title)", occurredAt: last.occurredAt)
                 do {
                     try await notify(summary, project: connection)
                     for event in pending { try await storage.markNotified(projectID: connection.id, eventID: event.id) }
-                } catch { errors[connection.id] = "Updated. An alert is waiting to be delivered." }
-            } else { for event in pending {
-                guard isCurrent(connection), connection.notificationsEnabled else { break }
-                do {
-                    try await notify(event, project: connection)
-                    try await storage.markNotified(projectID: connection.id, eventID: event.id)
-                } catch {
-                    // A failed delivery stays pending in SQLite for the next collection.
-                    errors[connection.id] = "Updated. An alert is waiting to be delivered."
+                } catch { deliveryFailed = true }
+            } else {
+                for event in pending {
+                    guard isCurrent(connection), connection.notificationsEnabled else { break }
+                    do {
+                        try await notify(event, project: connection)
+                        try await storage.markNotified(projectID: connection.id, eventID: event.id)
+                    } catch {
+                        // A failed delivery stays pending in SQLite for the next collection.
+                        deliveryFailed = true
+                    }
                 }
-            } }
-            await loadEvents()
+            }
+            guard isCurrent(connection), deliveryFailed != alertDeliveryPending.contains(projectID) else { return }
+            if deliveryFailed { alertDeliveryPending.insert(projectID) }
+            else { alertDeliveryPending.remove(projectID) }
         } catch {
             guard isCurrent(connection) else { return }
             errors[connection.id] = error.localizedDescription
@@ -361,17 +405,15 @@ final class AppStore: ObservableObject {
         connections.contains { $0.hasSameCollectionConfiguration(as: connection) }
     }
 
-    private func inspectionKey(_ connection: ProjectConnection) -> String { connection.id.uuidString + connection.credentialVersion.uuidString + connection.endpoint + connection.query }
-
     private func inspectAutomaticStats(_ connection: ProjectConnection, secret: String?) async -> ProjectConnection {
         let isSQL = connection.kind == .supabase && connection.endpoint.hasPrefix("https://api.supabase.com/v1/projects/")
         guard connection.kind == .postgres || connection.kind == .supabase else { return connection }
-        guard inspectedConnections.insert(inspectionKey(connection)).inserted else { return connection }
         var completed = false
         defer {
-            // Edits or a temporary failure during an await should allow the
-            // current source to be inspected again on its next refresh.
-            if !completed { inspectedConnections.remove(inspectionKey(connection)) }
+            // The per-project refresh guard already serializes inspections.
+            // A failed attempt must be eligible for retry on the next poll.
+            if completed { lastInspections[connection.id] = Date() }
+            else if isCurrent(connection) { lastInspections.removeValue(forKey: connection.id) }
         }
         do {
             if connection.kind == .supabase, !isSQL {
@@ -442,10 +484,13 @@ final class AppStore: ObservableObject {
         if (previous ?? "") != secret { connection.credentialVersion = UUID() }
         var needsInspection = false
         if let old = connections.first(where: { $0.id == connection.id }),
-           old.endpoint != connection.endpoint || old.query != connection.query || old.credentialVersion != connection.credentialVersion {
+           old.kind != connection.kind || old.endpoint != connection.endpoint || old.query != connection.query ||
+           old.authHeader != connection.authHeader || old.credentialVersion != connection.credentialVersion {
             connection.autoStats = nil
             needsInspection = true
-            if old.endpoint != connection.endpoint || old.query != connection.query { connection.sourceTables = nil }
+            if old.kind != connection.kind || old.endpoint != connection.endpoint || old.query != connection.query {
+                connection.sourceTables = nil
+            }
         }
         if secret.isEmpty { try credentials.delete(for: connection.id) }
         else { try credentials.save(secret: secret, for: connection.id) }
@@ -460,11 +505,13 @@ final class AppStore: ObservableObject {
         }
         if isNewConnection { pendingRangeReveals[connection.id] = selectedRange }
         connections = updated
-        if needsInspection { inspectedConnections.remove(inspectionKey(connection)) }
-        else if connection.sourceTables != nil { inspectedConnections.insert(inspectionKey(connection)) }
+        if needsInspection {
+            lastInspections.removeValue(forKey: connection.id)
+            errors.removeValue(forKey: connection.id)
+        } else if connection.sourceTables != nil { lastInspections[connection.id] = Date() }
+        if needsInspection || !connection.notificationsEnabled { alertDeliveryPending.remove(connection.id) }
         // Storage resets caches and event baselines when the source or credential changes.
         snapshots = Dictionary(uniqueKeysWithValues: try await storage.loadSnapshots().map { ($0.projectID, $0) })
-        await loadEvents()
         showExamples = false
         if connection.notificationsEnabled { _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) }
         lastAttempts.removeValue(forKey: connection.id)
@@ -505,14 +552,11 @@ final class AppStore: ObservableObject {
         connections.removeAll { $0.id == connection.id }
         snapshots.removeValue(forKey: connection.id)
         errors.removeValue(forKey: connection.id)
-        recentEvents.removeValue(forKey: connection.id)
+        alertDeliveryPending.remove(connection.id)
+        lastInspections.removeValue(forKey: connection.id)
+        lastAttempts.removeValue(forKey: connection.id)
         metricVisibilities.removeValue(forKey: connection.id)
         visibilityWrites.removeValue(forKey: connection.id)
-    }
-
-    func loadEvents() async {
-        guard let storage else { return }
-        for connection in connections { recentEvents[connection.id] = (try? await storage.eventsForDisplay(projectID: connection.id, limit: 3)) ?? [] }
     }
 
     private func notificationAuthorization() async -> Bool {
