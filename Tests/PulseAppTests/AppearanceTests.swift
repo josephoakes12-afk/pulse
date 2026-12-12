@@ -31,7 +31,7 @@ import Testing
         let args = ["--data-directory", directory.path]
         let store = AppStore(arguments: args)
         store.selectRange(.last24Hours)
-        store.selectAppearance(.dark)
+        store.appearance = .dark
         #expect(store.storageError == nil)
         let relaunched = AppStore(arguments: args)
         #expect(relaunched.appearance == .dark)
@@ -43,10 +43,10 @@ import Testing
         let reopened = AppStore(arguments: args)
         #expect(reopened.appearance == .dark)
         #expect(reopened.selectedRange == .lifetime)
-        reopened.selectAppearance(.light)
+        reopened.appearance = .light
         #expect(AppStore(arguments: args).appearance == .light)
         #expect(AppStore(arguments: args + ["--dark"]).appearance == .dark)
-        reopened.selectAppearance(.system)
+        reopened.appearance = .system
         #expect(AppStore(arguments: args).appearance == .system)
     }
 
@@ -54,13 +54,13 @@ import Testing
         let store = AppStore(examplesOnly: true)
         let original = store.snapshot(for: DemoData.projects[0].id)
         var choices = [PulseAppearance]()
-        let observer = store.$appearance.sink { choices.append($0) }
+        let observer = store.appearanceChanges.sink { choices.append($0) }
         defer { observer.cancel() }
-        store.selectAppearance(.system)
-        store.selectAppearance(.dark)
-        store.selectAppearance(.dark)
-        store.selectAppearance(.light)
-        store.selectAppearance(.system)
+        store.appearance = .system
+        store.appearance = .dark
+        store.appearance = .dark
+        store.appearance = .light
+        store.appearance = .system
         #expect(choices == [.system, .dark, .light, .system])
         #expect(store.snapshot(for: DemoData.projects[0].id) == original)
         #expect(store.selectedRange == .last7Days)

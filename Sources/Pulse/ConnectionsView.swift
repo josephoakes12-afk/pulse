@@ -56,9 +56,7 @@ struct ConnectionsView: View {
             }
         } detail: {
             if destination == .general {
-                GeneralSettings(preferences: preferences, appearance: Binding(
-                    get: { store.appearance }, set: store.selectAppearance
-                ))
+                GeneralSettings(preferences: preferences, appearance: $store.appearance)
             } else if destination == .cloud {
                 PrivateCloudSyncSettings(store: store)
             } else if let project = store.connections.first(where: { $0.id == selectedID }) {

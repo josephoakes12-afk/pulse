@@ -27,7 +27,7 @@ final class PulseAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificatio
         NSApp.setActivationPolicy(.accessory)
         configureMenus()
         UNUserNotificationCenter.current().delegate = self
-        appearanceObserver = AppStore.shared.$appearance.sink { [weak self] choice in
+        appearanceObserver = AppStore.shared.appearanceChanges.sink { [weak self] choice in
             let appearance = choice.native
             NSApp.appearance = appearance
             self?.popover.appearance = appearance

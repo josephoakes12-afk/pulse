@@ -48,7 +48,8 @@ final class AppStore: ObservableObject {
     @Published var widgetFocusProjectID: UUID?
     @Published var storageError: String?
     @Published var showExamples: Bool = true
-    @Published private(set) var appearance: PulseAppearance = .system
+    @Published private var currentAppearance: PulseAppearance = .system
+    var appearanceChanges: Published<PulseAppearance>.Publisher { $currentAppearance }
     @Published private(set) var selectedRange: MetricTimeRange = .last7Days
     @Published private var demoProjects = DemoData.projects
     private let demoSnapshots: [UUID: ProjectSnapshot]
@@ -104,12 +105,12 @@ final class AppStore: ObservableObject {
                let saved = try? JSONDecoder().decode([String: String].self, from: data) {
                 viewState = saved
                 selectedRange = saved["range"].flatMap(MetricTimeRange.init(rawValue:)) ?? .last7Days
-                appearance = saved["appearance"].flatMap(PulseAppearance.init(rawValue:)) ?? .system
+                currentAppearance = saved["appearance"].flatMap(PulseAppearance.init(rawValue:)) ?? .system
             }
         } catch { storageError = "Pulse couldn’t open its local storage. \(error.localizedDescription)" }
         // Preview overrides never change the stored choice when a range is saved.
-        if arguments.contains("--light") { appearance = .light }
-        else if arguments.contains("--dark") { appearance = .dark }
+        if arguments.contains("--light") { currentAppearance = .light }
+        else if arguments.contains("--dark") { currentAppearance = .dark }
     }
 
     func start() async {
@@ -302,10 +303,13 @@ final class AppStore: ObservableObject {
         saveViewState("range", value: range.rawValue)
     }
 
-    func selectAppearance(_ choice: PulseAppearance) {
-        guard appearance != choice else { return }
-        appearance = choice
-        saveViewState("appearance", value: choice.rawValue)
+    var appearance: PulseAppearance {
+        get { currentAppearance }
+        set {
+            guard currentAppearance != newValue else { return }
+            currentAppearance = newValue
+            saveViewState("appearance", value: newValue.rawValue)
+        }
     }
 
     private func saveViewState(_ key: String, value: String) {
